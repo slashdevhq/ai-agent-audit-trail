@@ -38,6 +38,7 @@ Change the parts in capitals, and ask your accountant or auditor to look at it.
 6. Supplier details and limits are changed by one person and confirmed by
    another.
 7. Before each payment run, ROLE checks the audit record against the last
-   saved hash and saves a new one in PLACE OUTSIDE THE SYSTEM.
+   saved hash, saves a new one in PLACE OUTSIDE THE SYSTEM, and looks at each
+   ready invoice whose supplier details have changed.
 8. ROLE reviews invoices just under the limit every MONTH OR QUARTER.
 ```

@@ -5,6 +5,7 @@ import argparse, json, sqlite3, sys
 from pathlib import Path
 
 from .demo import run_demo
+from .history import SECOND, WAITING
 from .ledger import Ledger
 from .rules import ONE_LINE_FIELDS, InputError, RuleViolation, quoted, report_line, safe, version_of
 from .verify import examine, export, reading, save_hash, verify
@@ -27,7 +28,7 @@ def show(db: Path, invoice_id: str) -> str:
     advice = [json.loads(r["details_json"]) for r in report.records if r["invoice_id"] == invoice_id and r["event_type"] == "agent_suggested"]
     lines += [f"Agent suggested: {quoted(advice[-1]['gl_code'])}, {quoted(advice[-1]['action'])}"] if advice else ["Agent suggested: nothing recorded"]
     lines += [f"  - {quoted(reason)}" for reason in advice[-1]["reasons"]] if advice else []
-    lines += [f"Stops an approval: {h}" for h in history.holds(invoice_id)] + [f"Note: {n}" for n in history.notes(invoice_id)]
+    lines += [f"Stops an approval: {h}" for h in history.holds(invoice_id) if state["status"] in (WAITING, SECOND)] + [f"Note: {n}" for n in history.notes(invoice_id)]
     lines += [f"Approval recorded for this version: {quoted(name)} at {quoted(when)}" for name, when in state["approvals"].values()]
     lines.append(f"Version: {version_of(state['fields'])}")
     return "\n".join(safe(line) for line in lines)

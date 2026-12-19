@@ -86,6 +86,9 @@ class Report:
             changes = ", ".join(f"{k} from {quoted(r['from'][k]) if r['from'] else 'nothing'} to {quoted(v)}" for k, v in r["to"].items()
                                 if not r["from"] or r["from"][k] != v)
             lines.append(f"  - Request {seq}, {r['kind']} {quoted(r['key'])}, asked for by {quoted(r['by'])}: {changes}")
+        again = [i for i, state in self.history.invoices.items() if state["supplier_changed"]]
+        lines.append(f"Ready invoices to look at again, because the supplier's details changed: {len(again)}")
+        lines += [f"  - Invoice {quoted(i)}, supplier {quoted(self.history.invoices[i]['fields']['supplier'])}" for i in again]
         lines.append("Outside this check: whether the names are the real people, and whether anyone read the text.")
         return "\n".join(report_line(line) for line in lines)
 

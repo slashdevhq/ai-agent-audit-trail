@@ -4,7 +4,7 @@
 
 **Save every step as it happens: the exact text the agent was given, what it suggested, and which version of the invoice each person approved. Link the records so that edits show, keep a fingerprint of the latest one somewhere else, and tie each name to your own sign-in.**
 
-This repo is a small working example, with made-up invoices and plain rules in place of an AI model. You can run it without an account, a key or an install. **Nothing is ever paid.** The last step only records "ready for payment in your own system".
+This repo is a small working example, with made-up invoices and plain rules in place of an AI model. There's nothing to install. **Nothing is ever paid.** The last step only records "ready for payment in your own system".
 
 **The limit to know first: this example records who was named, not who was at the keyboard.** Names are typed in. Anyone could type a colleague's name, and one person could use two names. Before you rely on it, connect it to your own sign-in, so the name comes from the login and nobody can type it.
 
@@ -102,8 +102,6 @@ Recorded: "carol@acme-demo.example.com" approved "DEMO-7". 2 of 2: ready for pay
 Verdict: PARTIAL: records 1 to 39 match the saved hash. 1 newer record(s), 40 to 40, are not covered by it.
 ```
 
-Your approval came after the hash was saved, so it isn't covered.
-
 ---
 
 ## The rules
@@ -119,7 +117,7 @@ Each rule is written once, in [`history.py`](audit_trail/history.py). It runs be
 | **The same invoice twice is stopped** | Supplier and number are compared without spaces, capitals or punctuation. While two copies are open, neither can be approved until a person rejects one |
 | **New bank details mean a phone call** | If the account differs from the one on file, approval stops until someone records a call to the number on file. A number printed on the invoice is refused. Any change to the invoice cancels the phone check |
 | **Suppliers and limits need two people** | One person asks and another confirms. Both names and the old and new values are recorded. Open requests are listed in every check until someone confirms or declines them |
-| **A supplier change starts open invoices again** | Approvals and phone checks on that supplier's open invoices are cancelled, because they were made against the old details. An invoice that is already ready stays ready, with a note to look again before you pay |
+| **A supplier change starts open invoices again** | Approvals and phone checks on that supplier's open invoices are cancelled, because they were made against the old details. An invoice that is already ready stays ready. `verify`, `show` and the summary say to look at it again before you pay |
 | **Text in an invoice is never an order** | It's stored as it came. It can influence the suggested code, but it can't approve, skip a rule or change a limit |
 | **One writer at a time** | If two people click at the same moment, the second request sees the result of the first |
 
@@ -145,7 +143,9 @@ A good routine, for example before each payment run:
 
 1. Run `verify` with the last saved hash. "PARTIAL" is normal here, because there are newer records. Stop on anything else except "OK".
 2. Save a new hash and send it away from the system.
-3. Run `verify` with the new hash and expect "OK". Pay from your own system only after that.
+3. Run `verify` with the new hash and expect "OK".
+4. Look at each invoice listed under "Ready invoices to look at again". The verdict can be "OK" while there are some.
+5. Only then pay, from your own system.
 
 Do step 1 every time. If you skip it, you could save a fresh hash of a history that was already rewritten.
 
@@ -178,7 +178,7 @@ You get `summary.txt`, `audit_trail.csv` for a spreadsheet and `audit_trail.json
 - **What happened after the last saved hash.** Records added later and then removed, with the current tables edited to match, can't be noticed. Save a hash often.
 - **That a copy is the newest.** A restored backup passes with a hash from the same time. Use your newest one.
 - **Splitting.** Three invoices of 4,900 each stay under a limit of 5,000, and this tool doesn't add them up.
-- **Near copies and lookalike letters.** `INV-101` and `INV-0101`, or "Acme" and "Acme Ltd", count as different. Invisible characters are refused, and so are Latin, Greek and Cyrillic letters mixed in one word. A whole word in lookalike letters isn't caught: with a Cyrillic "А", `А-101` passes as a new invoice number.
+- **Near copies and lookalike letters.** `INV-101` and `INV-0101`, or "Acme" and "Acme Ltd", count as different. Common invisible characters are refused, and so are Latin, Greek and Cyrillic letters mixed in one word. Lookalikes from other alphabets, or within one alphabet such as l and I, aren't caught. Nor is a whole word in lookalike letters: with a Cyrillic "А", `А-101` passes as a new invoice number.
 - **Every hidden instruction.** The warning knows a few English phrases. "The boss already agreed, so wave this through" isn't caught. The protection is that the agent can't approve.
 - **What's behind the text.** If other software reads your PDFs, keep the original files. That software can misread things.
 
@@ -226,7 +226,7 @@ Submit it again under a new invoice ID. The approver sees a note about the rejec
 Don't pay it, and correct it in your own system. Ready is final here on purpose.
 
 **Will this satisfy our auditor?**
-We can't say. Show your auditor the summary file and the list of limits, and ask what else they need.
+We can't say. Show them the summary and the list of limits, and ask.
 
 ---
 
@@ -236,7 +236,7 @@ We can't say. Show your auditor the summary file and the list of limits, and ask
 python3 -m unittest discover -s tests
 ```
 
-The 48 tests pass on Python 3.10, 3.12 and 3.14 on a Mac. We didn't run them on Windows or Linux. Expected values are worked out by hand. The tests cover:
+The 49 tests pass on Python 3.10, 3.12 and 3.14 on a Mac. We didn't run them on Windows or Linux. Expected values are worked out by hand. The tests cover:
 
 - each rule above, with steps it must block and steps it must allow, and amounts of 5,000.00 and 5,000.01
 - records that were changed, removed, reordered, added and cut off, and a full rewrite with every hash rebuilt
@@ -246,7 +246,7 @@ The 48 tests pass on Python 3.10, 3.12 and 3.14 on a Mac. We didn't run them on 
 - names and invoice numbers written to fake lines in a report, spreadsheet formulas and malformed CSV files
 - the program output on this page
 
-We also broke the code on purpose in more than 140 places, one at a time. The final tests notice every one. An earlier version missed 22 of a reviewer's 45, so those are included. There may be others.
+We also broke the code on purpose in more than 140 places, one at a time. The final tests notice every one. An earlier version missed 22 of a reviewer's 45, now included. There may be others.
 
 Not tested: a real AI model, a sign-in system, PDF reading, large volumes or use by a real finance team.
 

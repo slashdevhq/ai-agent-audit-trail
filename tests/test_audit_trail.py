@@ -283,6 +283,8 @@ class BankAndFile(Base):
             self.file("supplier", supplier_name="Red Paper Co", bank_account=bank, callback_phone=phone)
         ready = self.ledger.submit(invoice("R", "R"))
         self.ledger.approve("R", "bob", ready)
+        self.ledger.submit(invoice("X", "X"))
+        self.ledger.reject("X", "carol", "Not ours")
         version = self.ledger.submit(invoice(amount="6000.00", bank_account="NEW-9"))
         other = self.ledger.submit(invoice("B", "2", "6000.00", supplier="Blue Freight", bank_account="ACCT-2"))
         self.ledger.approve("B", "bob", other)
@@ -293,11 +295,11 @@ class BankAndFile(Base):
         self.assertEqual(self.status("A"), "waiting for approval")
         self.blocked("Phone the number on file first", self.ledger.approve, "A", "dave", version)
         self.ledger.phone_check("A", "bob", version, "555-0112", "Dana")
-        self.assertIn('Note: The bank account differs from the one on file, "ACCT-1". "bob" recorded a call to "555-0112".', self.shown("A"))
+        self.assertIn('Note: The bank account differed from the one on file at the time, "ACCT-1". "bob" recorded a call to "555-0112".', self.shown("A"))
         change("NEW-9", "555-0112")
         self.assertFalse([line for line in self.shown("A") if "recorded a call" in line])
         self.ledger.phone_check("A", "bob", version, "555-0112", "Dana")  # not needed now, but allowed
-        self.assertIn('Note: The bank account matches the one on file, "NEW-9". "bob" recorded a call to "555-0112".', self.shown("A"))
+        self.assertIn('Note: The bank account matched the one on file at the time, "NEW-9". "bob" recorded a call to "555-0112".', self.shown("A"))
         details = json.loads(self.ledger.conn.execute("SELECT details_json FROM audit_events ORDER BY seq DESC").fetchone()[0])
         self.assertEqual((details["account_on_file"], details["number_on_file"]), ("NEW-9", "555-0112"))
         change("NEW-7", "555-0112")
@@ -305,12 +307,19 @@ class BankAndFile(Base):
         self.assertEqual(self.ledger.approve("B", "carol", other)["approvals"], 2)  # another supplier's invoice isn't touched
         self.assertEqual(self.status("R"), READY)
         self.assertIn("Note: The supplier's details on file were changed after this invoice was marked ready. Look again before you pay.", self.shown("R"))
+        saved = self.save()
+        code, report = self.check(saved)
+        self.assertEqual((code, report[-3:-1]), (0, ["Ready invoices to look at again, because the supplier's details changed: 1",
+                                                     '  - Invoice "R", supplier "Red Paper Co"']))  # not X, which was rejected
+        self.assertFalse([line for line in self.shown("X") if "marked ready" in line])
+        self.assertFalse([line for i in "RX" for line in self.shown(i) if line.startswith("Stops an approval")])  # nothing left to approve
+        self.assertTrue([line for line in self.shown("A") if line.startswith("Stops an approval")])
 
     def test_open_requests_are_listed_and_can_be_declined(self):
         red = {"supplier_name": "Red Paper Co", "bank_account": "EVIL", "callback_phone": "555-0112"}
         number = self.ledger.request_change("supplier", "dave", red)  # record 7
         limit = self.ledger.request_change("limit", "dave", {"currency": "EUR", "amount": "10.00"})
-        self.assertEqual(self.check()[1][-4:-1], ["Open requests to change a supplier or limit: 2",
+        self.assertEqual(self.check()[1][-5:-2], ["Open requests to change a supplier or limit: 2",
             '  - Request 7, supplier "redpaperco", asked for by "dave": bank_account from "ACCT-1" to "EVIL"',
             '  - Request 8, limit "EUR", asked for by "dave": currency from nothing to "EUR", amount from nothing to "10.00"'])
         self.blocked("A reason is required", self.ledger.decline_change, "supplier", "carol", number, "", error=InputError)
@@ -374,6 +383,7 @@ class Verify(Base):
         body = [f"Database: {self.db}", "Records read: 11", f"Latest record: 11, hash {last}", "Chain problems: 0",
                 "Rule and table problems: 0", "Couldn't check: 0"]
         end = ["Open requests to change a supplier or limit: 0",
+               "Ready invoices to look at again, because the supplier's details changed: 0",
                "Outside this check: whether the names are the real people, and whether anyone read the text."]
         self.assertEqual(self.check(), (3, ["Audit trail check", *body, "Saved hash: none given", PARTIAL, *end]))
         saved = self.save()
@@ -602,6 +612,13 @@ class Verify(Base):
         self.finds("  - Rule or table: Database structure: \"trigger no_update\" is missing, added or changed.", "Rule and table problems: 1")
         conn.execute("CREATE TRIGGER no_update BEFORE UPDATE ON audit_events BEGIN SELECT 1; END")  # right name, does nothing
         self.finds("  - Rule or table: Database structure: \"trigger no_update\" is missing, added or changed.")
+
+    def test_second_structure_entry_with_the_same_name(self):
+        conn = sqlite3.connect(self.db, isolation_level=None)
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute("INSERT INTO sqlite_master SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master WHERE name = 'sqlite_autoindex_limits_1'")
+        conn.close()
+        self.finds('  - Rule or table: Database structure: "index sqlite_autoindex_limits_1" is missing, added or changed.')
 
     def test_swapped_database(self):
         saved, other = self.save(), self.dir / "other"

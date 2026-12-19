@@ -53,7 +53,7 @@ class History:
             found.append(f"Same supplier and invoice number as {', '.join(map(quoted, same))}, which was rejected.")
         if check := state["phoned"]:
             same_account = match_key(check["account_on_file"]) == match_key(inv["bank_account"])
-            found.append(f"The bank account {'matches' if same_account else 'differs from'} the one on file, {quoted(check['account_on_file'])}. "
+            found.append(f"The bank account {'matched' if same_account else 'differed from'} the one on file at the time, {quoted(check['account_on_file'])}. "
                          f"{quoted(check['by'])} recorded a call to {quoted(check['phone_called'])}.")
         if state["supplier_changed"]:
             found.append("The supplier's details on file were changed after this invoice was marked ready. Look again before you pay.")
