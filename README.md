@@ -144,7 +144,7 @@ A good routine, for example before each payment run:
 1. Run `verify` with the last saved hash. "PARTIAL" is normal here, because there are newer records. Stop on anything else except "OK".
 2. Save a new hash and send it away from the system.
 3. Run `verify` with the new hash and expect "OK".
-4. Look at each invoice listed under "Ready invoices to look at again". The verdict can be "OK" while there are some.
+4. Look at each invoice listed under "Ready invoices to look at again". The verdict can be "OK" while there are some. An invoice stays on that list after you check it, so keep your own note of the ones you've done.
 5. Only then pay, from your own system.
 
 Do step 1 every time. If you skip it, you could save a fresh hash of a history that was already rewritten.
