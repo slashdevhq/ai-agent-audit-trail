@@ -1,0 +1,81 @@
+"""The command line: demo, show, approve, verify, export and save-hash."""
+from __future__ import annotations
+
+import argparse, json, sqlite3, sys
+from pathlib import Path
+
+from .demo import run_demo
+from .ledger import Ledger
+from .rules import InputError, RuleViolation, invoice_as_text, safe, version_of
+from .verify import examine, export, reading, save_hash, verify
+
+
+def show(db: Path, invoice_id: str) -> str:
+    """What an approver needs to see, read from the history and not from the ordinary tables."""
+    with reading(db) as conn:
+        report = examine(conn, str(db))
+    if report.chain or report.rules or report.unchecked:
+        raise InputError("The stored record has problems, so it isn't shown for approval. Run verify.")
+    history = report.history
+    if invoice_id not in history.invoices:
+        raise InputError(f"Unknown invoice {invoice_id!r}.")
+    state = history.invoices[invoice_id]
+    lines = [f"Invoice {invoice_id}: {state['status']}", "Text on record:"]
+    lines += [f"  | {line}" for line in invoice_as_text(state["fields"]).split("\n")]
+    advice = [json.loads(r["details_json"]) for r in report.records if r["invoice_id"] == invoice_id and r["event_type"] == "agent_suggested"][-1]
+    lines += [f"Agent suggested: {advice['gl_code']}, {advice['action']}"] + [f"  - {reason}" for reason in advice["reasons"]]
+    lines += [f"Stops an approval: {h}" for h in history.holds(invoice_id)] + [f"Note: {n}" for n in history.notes(invoice_id)]
+    lines += [f"Approval recorded for this version: {name} at {when}" for name, when in state["approvals"].values()]
+    lines.append(f"Version: {version_of(state['fields'])}")
+    return "\n".join(safe(line) for line in lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python3 -m audit_trail", description="An audit trail for invoices an AI agent helps to handle.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    demo = commands.add_parser("demo", help="run the made-up example")
+    demo.add_argument("--out", type=Path, help="a new or empty folder")
+    for name, text in (("show", "print an invoice and its version"), ("approve", "record an approval of one exact version"),
+                       ("verify", "check a database without changing it"), ("export", "check it and write files for an auditor"),
+                       ("save-hash", "write the latest hash to a new file")):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--db", type=Path, required=True)
+        if name in ("show", "approve"):
+            command.add_argument("--invoice", required=True)
+        if name == "approve":
+            command.add_argument("--name", required=True, help="who approves. This is typed in, not proven")
+            command.add_argument("--version", required=True, help="the version printed by show")
+            command.add_argument("--note", default="")
+        if name in ("export", "save-hash"):
+            command.add_argument("--out", type=Path, required=True)
+        if name in ("verify", "export"):
+            command.add_argument("--saved-hash", type=Path, help="a hash file you kept somewhere else")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "demo":
+            run_demo(args.out)
+        elif args.command == "show":
+            print(show(args.db, args.invoice))
+        elif args.command == "approve":
+            ledger = Ledger(args.db)
+            try:
+                result = ledger.approve(args.invoice, args.name, args.version, args.note)
+            finally:
+                ledger.close()
+            print(safe(f"Recorded: {args.name} approved {args.invoice}. {result['approvals']} of {result['needed']}: {result['result']}."))
+        elif args.command == "verify":
+            report = verify(args.db, args.saved_hash)
+            print(report.text())
+            return report.verdict[0]
+        elif args.command == "export":
+            report = export(args.db, args.out, args.saved_hash)
+            print(report.text())
+            print(f"Files written to {args.out}" if report.records else "No files were written.")
+            return report.verdict[0]
+        else:
+            latest = save_hash(args.db, args.out)
+            print(f"Saved the hash of record {latest['records']} to {args.out}. Keep it where the people who run this database can't change it.")
+        return 0
+    except (InputError, RuleViolation, sqlite3.Error, OSError) as err:
+        print(f"Not done: {safe(err)}", file=sys.stderr)
+        return 1

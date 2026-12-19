@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+
+# Real invoices, bank details, audit databases and exports stay out of git
+*.csv
+!demo_data/*.csv
+*.db
+*.db-*
+*.sqlite*
+audit_trail.json
+saved-hash*.json
+summary.txt
+out/
+
+.env*
+.DS_Store
