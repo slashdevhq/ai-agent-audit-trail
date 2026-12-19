@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .demo import run_demo
 from .ledger import Ledger
-from .rules import InputError, RuleViolation, invoice_as_text, safe, version_of
+from .rules import ONE_LINE_FIELDS, InputError, RuleViolation, quoted, report_line, safe, version_of
 from .verify import examine, export, reading, save_hash, verify
 
 
@@ -18,14 +18,17 @@ def show(db: Path, invoice_id: str) -> str:
         raise InputError("The stored record has problems, so it isn't shown for approval. Run verify.")
     history = report.history
     if invoice_id not in history.invoices:
-        raise InputError(f"Unknown invoice {invoice_id!r}.")
+        raise InputError(f"Unknown invoice {quoted(invoice_id)}.")
     state = history.invoices[invoice_id]
-    lines = [f"Invoice {invoice_id}: {state['status']}", "Text on record:"]
-    lines += [f"  | {line}" for line in invoice_as_text(state["fields"]).split("\n")]
-    advice = [json.loads(r["details_json"]) for r in report.records if r["invoice_id"] == invoice_id and r["event_type"] == "agent_suggested"][-1]
-    lines += [f"Agent suggested: {advice['gl_code']}, {advice['action']}"] + [f"  - {reason}" for reason in advice["reasons"]]
+    lines = [f"Invoice {quoted(invoice_id)}: {state['status']}"] + [f"  {k}: {quoted(state['fields'][k])}" for k in ONE_LINE_FIELDS]
+    lines.append("  invoice_text, cut into pieces of 70 characters:")
+    for line in map(safe, state["fields"]["invoice_text"].split("\n")):  # short pieces, so a padded line can't wrap into a fake one
+        lines += [f"  | {line[i:i + 70]}" for i in range(0, max(len(line), 1), 70)]
+    advice = [json.loads(r["details_json"]) for r in report.records if r["invoice_id"] == invoice_id and r["event_type"] == "agent_suggested"]
+    lines += [f"Agent suggested: {quoted(advice[-1]['gl_code'])}, {quoted(advice[-1]['action'])}"] if advice else ["Agent suggested: nothing recorded"]
+    lines += [f"  - {quoted(reason)}" for reason in advice[-1]["reasons"]] if advice else []
     lines += [f"Stops an approval: {h}" for h in history.holds(invoice_id)] + [f"Note: {n}" for n in history.notes(invoice_id)]
-    lines += [f"Approval recorded for this version: {name} at {when}" for name, when in state["approvals"].values()]
+    lines += [f"Approval recorded for this version: {quoted(name)} at {quoted(when)}" for name, when in state["approvals"].values()]
     lines.append(f"Version: {version_of(state['fields'])}")
     return "\n".join(safe(line) for line in lines)
 
@@ -62,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = ledger.approve(args.invoice, args.name, args.version, args.note)
             finally:
                 ledger.close()
-            print(safe(f"Recorded: {args.name} approved {args.invoice}. {result['approvals']} of {result['needed']}: {result['result']}."))
+            print(safe(f"Recorded: {quoted(args.name)} approved {quoted(args.invoice)}. {result['approvals']} of {result['needed']}: {result['result']}."))
         elif args.command == "verify":
             report = verify(args.db, args.saved_hash)
             print(report.text())
@@ -77,5 +80,5 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Saved the hash of record {latest['records']} to {args.out}. Keep it where the people who run this database can't change it.")
         return 0
     except (InputError, RuleViolation, sqlite3.Error, OSError) as err:
-        print(f"Not done: {safe(err)}", file=sys.stderr)
+        print(f"Not done: {report_line(err)}", file=sys.stderr)
         return 1

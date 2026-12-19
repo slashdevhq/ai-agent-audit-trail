@@ -1,14 +1,14 @@
 """Read an audit database without changing it, check it, and write the auditor's files."""
 from __future__ import annotations
 
-import csv, json, re, sqlite3, unicodedata, urllib.parse
+import csv, json, re, sqlite3, urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
 from .history import History
-from .rules import RULES_VERSION, InputError, safe, sha256, to_json
+from .rules import RULES_VERSION, InputError, quoted, report_line, sha256, to_json
 
 OK, FAILED, PARTIAL, NOT_CHECKED = 0, 1, 3, 4  # exit codes; 2 is a mistyped command
 FIRST_LINK = "0" * 64
@@ -42,7 +42,10 @@ def reading(path: Path) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 def _objects(conn: sqlite3.Connection) -> dict:
-    return {f"{r[0]} {r[1]}": r[2] for r in conn.execute("SELECT type, name, sql FROM sqlite_master")}
+    found: dict[str, list] = {}
+    for kind, name, sql in conn.execute("SELECT type, name, sql FROM sqlite_master"):
+        found.setdefault(f"{kind} {name}", []).append(sql)
+    return found
 
 
 @dataclass
@@ -78,8 +81,13 @@ class Report:
                  f"Couldn't check: {len(self.unchecked)}", f"Saved hash: {self.saved}", f"Verdict: {self.verdict[1]}"]
         for label, items in (("Chain", self.chain), ("Rule or table", self.rules), ("Couldn't check", self.unchecked)):
             lines += [f"  - {label}: {item}" for item in items]
+        lines.append(f"Open requests to change a supplier or limit: {len(self.history.requests)}")
+        for seq, r in self.history.requests.items():
+            changes = ", ".join(f"{k} from {quoted(r['from'][k]) if r['from'] else 'nothing'} to {quoted(v)}" for k, v in r["to"].items()
+                                if not r["from"] or r["from"][k] != v)
+            lines.append(f"  - Request {seq}, {r['kind']} {quoted(r['key'])}, asked for by {quoted(r['by'])}: {changes}")
         lines.append("Outside this check: whether the names are the real people, and whether anyone read the text.")
-        return "\n".join(safe(line) for line in lines)
+        return "\n".join(report_line(line) for line in lines)
 
 
 def examine(conn: sqlite3.Connection, path: str) -> Report:
@@ -90,8 +98,9 @@ def examine(conn: sqlite3.Connection, path: str) -> Report:
         blank.execute(sql)
     expected, actual = _objects(blank), _objects(conn)
     blank.close()
-    report.rules += [f"Database structure: {name} is missing, added or changed."
+    report.rules += [f"Database structure: {quoted(name)} is missing, added or changed."
                      for name in sorted(expected.keys() | actual.keys()) if expected.get(name) != actual.get(name)]
+    report.rules += [f"Database file: {quoted(r[0])}" for r in conn.execute("PRAGMA integrity_check") if r[0] != "ok"]
     if "table audit_events" not in actual:
         raise InputError("This isn't an audit trail database: it has no audit_events table.")
     report.records = [dict(r) for r in conn.execute("SELECT * FROM audit_events ORDER BY seq")]
@@ -108,11 +117,11 @@ def examine(conn: sqlite3.Connection, path: str) -> Report:
             if r["text_sha256"] != sha256(r["text_held"]):
                 report.chain.append(f"{name}: the stored text doesn't match its hash.")
             if r["rules_version"] != RULES_VERSION:
-                report.unchecked.append(f"{name}: made under {r['rules_version']}, but this program only knows {RULES_VERSION}.")
+                report.unchecked.append(f"{name}: made under {quoted(r['rules_version'])}, but this program only knows {RULES_VERSION}.")
             else:
                 report.history.apply(r, json.loads(r["details_json"]))
         except Exception as err:  # a damaged record can fail in any way: report it and go on
-            report.rules.append(f"{name} ({r['event_type']}): {err if str(err) else type(err).__name__}")
+            report.rules.append(f"{name}, {quoted(r['event_type'])}: {err if str(err) else type(err).__name__}")
         link, seq = r["entry_hash"], (r["seq"] + 1 if isinstance(r["seq"], int) else seq + 1)
     for table, rows in report.history.tables().items():
         if f"table {table}" in actual:
@@ -120,12 +129,16 @@ def examine(conn: sqlite3.Connection, path: str) -> Report:
     return report
 
 def _compare(table: str, rows: dict, conn: sqlite3.Connection, report: Report) -> None:
-    stored = {r["key"]: dict(r) for r in conn.execute(f"SELECT * FROM {table}")}
+    stored: dict[str, dict] = {}
+    for r in conn.execute(f"SELECT * FROM {table}"):
+        if r["key"] in stored:
+            report.rules.append(f"Table {table}: {quoted(r['key'])} is there more than once.")
+        stored[r["key"]] = dict(r)
     for key in sorted(rows.keys() | stored.keys(), key=str):
         if key not in stored or key not in rows:
-            report.rules.append(f"Table {table}: {key} is {'missing' if key in rows else 'there, but not in the history'}.")
+            report.rules.append(f"Table {table}: {quoted(key)} is {'missing' if key in rows else 'there, but not in the history'}.")
             continue
-        report.rules += [f"Table {table}: {key} has {c} {stored[key].get(c)!r}, but the history says {rows[key][c]!r}."
+        report.rules += [f"Table {table}: {quoted(key)} has {c} {quoted(stored[key].get(c))}, but the history says {quoted(rows[key][c])}."
                          for c in TABLE_COLUMNS[table] if stored[key].get(c) != rows[key][c]]
 
 
@@ -181,17 +194,17 @@ def new_folder(folder: Path) -> None:
         raise InputError(f"{folder} isn't empty. Choose a new folder, so nothing is overwritten.")
 
 def _cell(value: object) -> str:
-    """Put ' in front of text a spreadsheet would run as a formula."""
-    text = str(value)
-    start = unicodedata.normalize("NFKC", text).lstrip()[:1]
-    return "'" + text if start and start in "=+-@" or text[:1] in ("\t", "\r") else text
+    """Put ' before anything a spreadsheet could run as a formula, also after a ; or a line break inside the text."""
+    return re.sub(r"(^|[;\t\r\n])(\s*)(?=[=+\-@\uff1d\uff0b\uff0d\uff20])", r"\1\2'", str(value))
 
 def summary(report: Report) -> str:
     lines = [report.text(), "", "Who was named as approving the current version"]
     for invoice_id, state in report.history.invoices.items():
-        inv, names = state["fields"], "; ".join(f"{name} at {when}" for name, when in state["approvals"].values())
-        lines.append(safe(f"  {invoice_id} | {inv['supplier']} | {inv['invoice_number']} | {inv['amount']} {inv['currency']} | "
-                          f"{inv['gl_code']} | {state['status']} | {names or 'nobody'}"))
+        inv = state["fields"]
+        lines += ["", f"Invoice {quoted(invoice_id)}", f"  status: {state['status']}", f"  approvals recorded: {len(state['approvals'])}"]
+        lines += [f"  approval {n}: {quoted(name)} at {quoted(when)}" for n, (name, when) in enumerate(state["approvals"].values(), 1)]
+        lines += [f"  {k}: {quoted(inv[k])}" for k in ("supplier", "invoice_number", "amount", "currency", "bank_account", "gl_code")]
+        lines += [f"  note: {note}" for note in report.history.notes(invoice_id)]
     return "\n".join(lines) + "\n"
 
 def export(db: Path, folder: Path, saved_hash: Path | None = None) -> Report:

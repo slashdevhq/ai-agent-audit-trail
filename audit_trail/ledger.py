@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from .history import changes_between, clean_reference
-from .rules import (AGENT_NAME, RULES_VERSION, InputError, RuleViolation, clean_invoice, invoice_as_text, one_line, sha256,
+from .rules import (AGENT_NAME, RULES_VERSION, InputError, RuleViolation, clean_invoice, invoice_as_text, match_key, one_line, quoted, sha256,
                     suggest, to_json, version_of)
 from .verify import COLUMNS, FIRST_LINK, SCHEMA, TABLE_COLUMNS, Report, entry_hash, examine
 
@@ -69,7 +69,7 @@ class Ledger:
     @staticmethod
     def _invoice(report: Report, invoice_id: str) -> dict:
         if invoice_id not in report.history.invoices:
-            raise InputError(f"Unknown invoice {invoice_id!r}.")
+            raise InputError(f"Unknown invoice {quoted(invoice_id)}.")
         return report.history.invoices[invoice_id]["fields"]
 
     def _ask_agent(self, report: Report, invoice_id: str) -> str:
@@ -99,7 +99,9 @@ class Ledger:
     def phone_check(self, invoice_id: str, who: str, version: str, phone_called: str, spoke_to: str) -> None:
         with self._step() as report:
             inv = self._invoice(report, invoice_id)
-            details = {"version_shown": version, "bank_account": inv["bank_account"], "phone_called": phone_called, "spoke_to": spoke_to}
+            on_file = report.history.suppliers.get(match_key(inv["supplier"]), {})
+            details = {"version_shown": version, "bank_account": inv["bank_account"], "phone_called": phone_called, "spoke_to": spoke_to,
+                       "account_on_file": on_file.get("bank_account"), "number_on_file": on_file.get("callback_phone")}
             self._add(report, "bank_phone_check", who, details, invoice_id, invoice_as_text(inv))
 
     def approve(self, invoice_id: str, who: str, version: str, note: str = "") -> dict:
@@ -123,3 +125,8 @@ class Ledger:
     def confirm_change(self, kind: str, who: str, request: int) -> None:
         with self._step() as report:
             self._add(report, f"{kind}_change_confirmed", who, {"request": request})
+
+    def decline_change(self, kind: str, who: str, request: int, reason: str) -> None:
+        """Close an open request. The person who asked can do this too, to take it back."""
+        with self._step() as report:
+            self._add(report, f"{kind}_change_declined", who, {"request": request, "reason": reason})

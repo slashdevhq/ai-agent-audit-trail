@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-RULES_VERSION = "rules-v2"  # change this whenever a rule below or in history.py changes
+RULES_VERSION = "rules-v3"  # change this whenever a rule below or in history.py changes
 READY = "ready for payment in your own system"
 NO_CODE = "6999-Needs-Coding"
 AGENT_NAME = "stand-in-rule-agent"
@@ -29,16 +29,33 @@ def to_json(value: object) -> str:
 def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+# Characters that show nothing but aren't control characters: Unicode's "default ignorable" list, and three blanks.
+_BLANK = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff"
+                    "\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+
 def safe(text: object) -> str:
     """Show line breaks and invisible characters as codes, so a name can't fake a line in a report."""
-    return "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in str(text))
+    return "".join(c if c.isprintable() and not _BLANK.match(c) else f"\\u{ord(c):04x}" for c in str(text))
+
+def report_line(text: object) -> str:
+    """Also show long gaps as codes, so padding can't push text onto what looks like a new line."""
+    return re.sub(r"(?<=\S) {2,}", lambda m: "\\u0020" * len(m.group()), safe(text))
+
+def quoted(value: object) -> str:
+    """A value from outside, for a report. The quotes show where it ends, so it can't pose as another field."""
+    return report_line('"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"')
 
 def one_line(value: object, label: str) -> str:
     text = str(value if value is not None else "").strip()
     if not text:
         raise InputError(f"{label} is required.")
-    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in text):
+    if len(text) > 200:
+        raise InputError(f"{label} is longer than 200 characters.")
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp") or _BLANK.match(c) for c in text):
         raise InputError(f"{label} contains a line break or an invisible character.")
+    for word in re.findall(r"[^\W\d_]+", unicodedata.normalize("NFKC", text)):
+        if len({unicodedata.name(c, "").split(" ")[0] for c in word} & {"LATIN", "GREEK", "CYRILLIC"}) > 1:
+            raise InputError(f"{label} mixes alphabets inside one word: {quoted(word)}.")
     return text
 
 def match_key(text: str) -> str:

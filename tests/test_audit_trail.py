@@ -10,7 +10,7 @@ sys.path.insert(0, str(REPO))
 
 from audit_trail import cli, verify as v  # noqa: E402
 from audit_trail.ledger import Ledger  # noqa: E402
-from audit_trail.rules import InputError, RuleViolation, read_csv  # noqa: E402
+from audit_trail.rules import InputError, RuleViolation, quoted, read_csv  # noqa: E402
 
 READY = "ready for payment in your own system"
 PARTIAL = "Verdict: PARTIAL: the chain is consistent, but we can't rule out a full rewrite. No saved hash was given."
@@ -63,6 +63,9 @@ class Base(unittest.TestCase):
     def check(self, saved=None):
         """The printed report and the exit code, through the real command."""
         return self.command("verify", "--db", self.db, *(["--saved-hash", saved] if saved else []))
+
+    def shown(self, invoice_id):
+        return self.command("show", "--db", self.db, "--invoice", invoice_id)[1]
 
     def command(self, *args):
         out = io.StringIO()
@@ -166,6 +169,22 @@ class Approvals(Base):
         self.ledger.change("C", "alice", {"gl_code": ""}, "Blank")
         self.assertEqual(self.ledger.approve("C", "bob", self.ledger.change("C", "alice", {"gl_code": "7000-Advice"}, "Advice"))["result"], READY)
 
+    def test_lookalike_and_blank_characters(self):
+        self.ledger.submit(invoice(amount="6000.00"))
+        for mark in ("\u3164", "\u115f", "\ufe0f", "\u034f", "\u2800", "\u2028", "\u2029", "\u00ad", "\ue000", "\U000e0101"):
+            with self.subTest(repr(mark)):
+                self.blocked("invisible character", self.ledger.submit, invoice("B", f"INV-1{mark}x"), error=InputError)
+                self.blocked("invisible character", self.ledger.reject, "A", f"bob{mark}x", "No", error=InputError)
+        for mixed in ("\u0406NV-1", "b\u03bfb"):  # a Cyrillic I and a Greek o between Latin letters
+            self.blocked("mixes alphabets", self.ledger.submit, invoice("B", mixed), error=InputError)
+        self.blocked("longer than 200", self.ledger.submit, invoice("B", "1" * 201), error=InputError)
+        names = ("Zo\u00eb O'Brien-\u0141uk", "\u041e\u043b\u044c\u0433\u0430 Smith", "\u5c71\u7530 Taro", "\u0391\u03bd\u03bd\u03b1", "\u041c\u0422\u0421-Bank 24")
+        for n, name in enumerate(names):  # real names in one or several alphabets
+            self.ledger.submit(invoice(f"N{n}", f"N{n}", submitted_by=name))
+        whole_word = self.ledger.submit(invoice("C", "\u0410-1"))  # Cyrillic A alone in its word: a known miss, stated in the README
+        self.ledger.submit(invoice("D", "A-1"))
+        self.assertEqual(self.ledger.approve("C", "bob", whole_word)["result"], READY)
+
     def test_closed_invoices_stay_closed(self):
         version = self.ledger.submit(invoice())
         self.ledger.approve("A", "bob", version)
@@ -180,20 +199,20 @@ class Approvals(Base):
     def test_duplicates(self):
         first = self.ledger.submit(invoice("A", "INV-2026/01"))
         copy = self.ledger.submit(invoice("B", "inv 2026 01", supplier="RED-paper co."))
-        self.blocked("invoice number as B", self.ledger.approve, "A", "bob", first)  # nobody has decided which one is real
-        self.blocked("invoice number as A", self.ledger.approve, "B", "bob", copy)
+        self.blocked('invoice number as "B"', self.ledger.approve, "A", "bob", first)  # nobody has decided which one is real
+        self.blocked('invoice number as "A"', self.ledger.approve, "B", "bob", copy)
         self.ledger.reject("B", "carol", "Copy")
         self.ledger.approve("A", "bob", first)
         self.ledger.submit(invoice("C", "77"))
         moved = self.ledger.change("C", "dave", {"invoice_number": "INV202601"}, "Number")  # now collides with a ready invoice
-        self.blocked("invoice number as A", self.ledger.approve, "C", "bob", moved)
-        self.blocked("invoice number as A", self.ledger.approve, "D", "bob", self.ledger.submit(invoice("D", "INV-2026-01")))
+        self.blocked('invoice number as "A"', self.ledger.approve, "C", "bob", moved)
+        self.blocked('invoice number as "A"', self.ledger.approve, "D", "bob", self.ledger.submit(invoice("D", "INV-2026-01")))
 
     def test_copy_of_a_rejected_invoice_is_allowed_with_a_note(self):
         self.ledger.submit(invoice())
         self.ledger.reject("A", "carol", "Wrong date")
         version = self.ledger.submit(invoice("B"))
-        self.assertIn("Note: Same supplier and invoice number as A, which was rejected.", self.command("show", "--db", self.db, "--invoice", "B")[1])
+        self.assertIn('Note: Same supplier and invoice number as "A", which was rejected.', self.command("show", "--db", self.db, "--invoice", "B")[1])
         self.assertEqual(self.ledger.approve("B", "bob", version)["result"], READY)
 
     def test_odd_input_is_refused(self):
@@ -213,6 +232,7 @@ class BankAndFile(Base):
         version = self.ledger.submit(invoice(bank_account="NEW-9"))
         phone = self.ledger.phone_check
         self.blocked("Phone the number on file first", self.ledger.approve, "A", "bob", version)
+        self.assertIn("Stops an approval: The bank account differs from the one on file. Phone the number on file first.", self.shown("A"))
         self.blocked("isn't the phone number on file", phone, "A", "bob", version, "555-0199", "Dana")
         self.blocked("isn't the phone number on file", phone, "A", "bob", version, "+1 555-0112", "Dana")  # we don't guess country codes
         self.blocked("can't do the phone check", phone, "A", "Alice", version, "555-0112", "Dana")
@@ -256,6 +276,50 @@ class BankAndFile(Base):
         self.assertEqual(rows[0], "dave")
         self.assertEqual(json.loads(rows[1]), {"from": {**red, "callback_phone": "555-0112"}, "to": red})
         self.assertEqual(self.check()[0], 3)
+
+
+    def test_confirmed_supplier_change_starts_open_invoices_again(self):
+        def change(bank, phone):
+            self.file("supplier", supplier_name="Red Paper Co", bank_account=bank, callback_phone=phone)
+        ready = self.ledger.submit(invoice("R", "R"))
+        self.ledger.approve("R", "bob", ready)
+        version = self.ledger.submit(invoice(amount="6000.00", bank_account="NEW-9"))
+        other = self.ledger.submit(invoice("B", "2", "6000.00", supplier="Blue Freight", bank_account="ACCT-2"))
+        self.ledger.approve("B", "bob", other)
+        change("ACCT-1", "555-0199")  # a wrong number gets on file and is phoned
+        self.ledger.phone_check("A", "bob", version, "555-0199", "Eve")
+        self.ledger.approve("A", "carol", version)
+        change("ACCT-1", "555-0112")  # and is corrected
+        self.assertEqual(self.status("A"), "waiting for approval")
+        self.blocked("Phone the number on file first", self.ledger.approve, "A", "dave", version)
+        self.ledger.phone_check("A", "bob", version, "555-0112", "Dana")
+        self.assertIn('Note: The bank account differs from the one on file, "ACCT-1". "bob" recorded a call to "555-0112".', self.shown("A"))
+        change("NEW-9", "555-0112")
+        self.assertFalse([line for line in self.shown("A") if "recorded a call" in line])
+        self.ledger.phone_check("A", "bob", version, "555-0112", "Dana")  # not needed now, but allowed
+        self.assertIn('Note: The bank account matches the one on file, "NEW-9". "bob" recorded a call to "555-0112".', self.shown("A"))
+        details = json.loads(self.ledger.conn.execute("SELECT details_json FROM audit_events ORDER BY seq DESC").fetchone()[0])
+        self.assertEqual((details["account_on_file"], details["number_on_file"]), ("NEW-9", "555-0112"))
+        change("NEW-7", "555-0112")
+        self.blocked("Phone the number on file first", self.ledger.approve, "A", "carol", version)
+        self.assertEqual(self.ledger.approve("B", "carol", other)["approvals"], 2)  # another supplier's invoice isn't touched
+        self.assertEqual(self.status("R"), READY)
+        self.assertIn("Note: The supplier's details on file were changed after this invoice was marked ready. Look again before you pay.", self.shown("R"))
+
+    def test_open_requests_are_listed_and_can_be_declined(self):
+        red = {"supplier_name": "Red Paper Co", "bank_account": "EVIL", "callback_phone": "555-0112"}
+        number = self.ledger.request_change("supplier", "dave", red)  # record 7
+        limit = self.ledger.request_change("limit", "dave", {"currency": "EUR", "amount": "10.00"})
+        self.assertEqual(self.check()[1][-4:-1], ["Open requests to change a supplier or limit: 2",
+            '  - Request 7, supplier "redpaperco", asked for by "dave": bank_account from "ACCT-1" to "EVIL"',
+            '  - Request 8, limit "EUR", asked for by "dave": currency from nothing to "EUR", amount from nothing to "10.00"'])
+        self.blocked("A reason is required", self.ledger.decline_change, "supplier", "carol", number, "", error=InputError)
+        self.blocked("no open limit request", self.ledger.decline_change, "limit", "carol", number, "No")
+        self.ledger.decline_change("supplier", "carol", number, "Not asked for by the supplier")
+        self.ledger.decline_change("limit", "dave", limit, "My mistake")  # the person who asked takes it back
+        self.assertIn("Open requests to change a supplier or limit: 0", self.check()[1])
+        self.blocked("no open supplier request", self.ledger.confirm_change, "supplier", "bob", number)
+        self.blocked("no open supplier request", self.ledger.decline_change, "supplier", "bob", number, "Again")
 
 
 class AgentText(Base):
@@ -309,12 +373,13 @@ class Verify(Base):
         last = self.ledger.conn.execute("SELECT entry_hash FROM audit_events WHERE seq = 11").fetchone()[0]
         body = [f"Database: {self.db}", "Records read: 11", f"Latest record: 11, hash {last}", "Chain problems: 0",
                 "Rule and table problems: 0", "Couldn't check: 0"]
-        end = "Outside this check: whether the names are the real people, and whether anyone read the text."
-        self.assertEqual(self.check(), (3, ["Audit trail check", *body, "Saved hash: none given", PARTIAL, end]))
+        end = ["Open requests to change a supplier or limit: 0",
+               "Outside this check: whether the names are the real people, and whether anyone read the text."]
+        self.assertEqual(self.check(), (3, ["Audit trail check", *body, "Saved hash: none given", PARTIAL, *end]))
         saved = self.save()
         self.assertEqual(json.loads(saved.read_text()), {"records": 11, "latest_hash": last})
         self.assertEqual(self.check(saved), (0, ["Audit trail check", *body, f"Saved hash: {saved}, saved at record 11",
-                         "Verdict: OK: the chain is consistent, the recorded steps follow the rules, and all 11 records match the saved hash.", end]))
+                         "Verdict: OK: the chain is consistent, the recorded steps follow the rules, and all 11 records match the saved hash.", *end]))
         self.assertEqual(self.db.read_bytes(), before)
         self.ledger.reject("B", "carol", "No")
         self.ledger.submit(invoice("C", "3"))  # 11 + 1 + 2 = 14 records
@@ -333,7 +398,7 @@ class Verify(Base):
                 ("removed", lambda rows: rows.pop(7) and None, ["  - Chain: Record 9: expected record 8 here. Records are missing or out of order.",
                                                                 "  - Chain: Record 9: doesn't link to the record before it."]),
                 ("reordered", swap, ["  - Chain: Record 7: its content doesn't match its own hash.", "  - Chain: Record 7: doesn't link to the record before it."]),
-                ("inserted", insert, ["  - Chain: Record 8: doesn't link to the record before it.", "  - Rule or table: Record 8 (invoice_submitted): A was already submitted."])):
+                ("inserted", insert, ["  - Chain: Record 8: doesn't link to the record before it.", "  - Rule or table: Record 8, \"invoice_submitted\": \"A\" was already submitted."])):
             with self.subTest(name):
                 self.tamper(edit=edit)
                 self.finds(*lines)
@@ -352,19 +417,19 @@ class Verify(Base):
         self.assertEqual(self.check()[0], 3)  # cut off neatly: only the saved hash shows it
         self.finds("  - Chain: The saved hash was taken at record 11, but the database stops at 9. Records were cut off.", saved=saved)
         self.tamper("DELETE FROM audit_events WHERE seq > 8;")
-        self.finds(f"  - Rule or table: Table invoices: A has status '{READY}', but the history says 'waiting for approval'.")
+        self.finds(f'  - Rule or table: Table invoices: "A" has status "{READY}", but the history says "waiting for approval".')
 
     def test_ordinary_tables_are_compared_and_block_new_steps(self):
         original = self.db.read_bytes()
         for sql, line in (
                 ("UPDATE suppliers SET callback_phone = '555-0199' WHERE key = 'redpaperco'",
-                 "Table suppliers: redpaperco has callback_phone '555-0199', but the history says '555-0112'."),
-                ("UPDATE limits SET amount = '99999.00'", "Table limits: USD has amount '99999.00', but the history says '5000.00'."),
-                ("UPDATE invoices SET amount = '9.00' WHERE key = 'A'", "Table invoices: A has amount '9.00', but the history says '100.00'."),
+                 'Table suppliers: "redpaperco" has callback_phone "555-0199", but the history says "555-0112".'),
+                ("UPDATE limits SET amount = '99999.00'", 'Table limits: "USD" has amount "99999.00", but the history says "5000.00".'),
+                ("UPDATE invoices SET amount = '9.00' WHERE key = 'A'", 'Table invoices: "A" has amount "9.00", but the history says "100.00".'),
                 (f"UPDATE invoices SET status = '{READY}' WHERE key = 'B'",
-                 f"Table invoices: B has status '{READY}', but the history says 'waiting for approval'."),
-                ("DELETE FROM invoices WHERE key = 'B'", "Table invoices: B is missing."),
-                ("INSERT INTO limits VALUES ('EUR', 'EUR', '1.00')", "Table limits: EUR is there, but not in the history.")):
+                 f'Table invoices: "B" has status "{READY}", but the history says "waiting for approval".'),
+                ("DELETE FROM invoices WHERE key = 'B'", 'Table invoices: "B" is missing.'),
+                ("INSERT INTO limits VALUES ('EUR', 'EUR', '1.00')", 'Table limits: "EUR" is there, but not in the history.')):
             with self.subTest(sql):
                 self.ledger.conn.execute(sql)
                 self.finds("Chain problems: 0", "Rule and table problems: 1", f"  - Rule or table: {line}")
@@ -388,22 +453,144 @@ class Verify(Base):
             rows.insert(8, dict(ok, event_type="rejected", details_json='{"reason":"No"}'))
             rows.insert(9, ok)
         for name, edit, line in (
-                ("approval after a rejection", rejected_then_approved, "Record 10 (approved): A is closed (rejected)."),
-                ("approval by the submitter", lambda rows: rows[8].update(actor_id="alice"), "Record 9 (approved): Someone who submitted or changed the invoice can't approve it."),
-                ("approval by the agent", lambda rows: rows[8].update(actor_type="agent"), "Record 9 (approved): 'approved' was recorded for a agent."),
+                ("approval after a rejection", rejected_then_approved, 'Record 10, "approved": "A" is closed (rejected).'),
+                ("approval by the submitter", lambda rows: rows[8].update(actor_id="alice"), "Record 9, \"approved\": Someone who submitted or changed the invoice can't approve it."),
+                ("approval by the agent", lambda rows: rows[8].update(actor_type="agent"), 'Record 9, "approved": "approved" was recorded for this kind of actor: "agent".'),
                 ("ready too early", lambda rows: rows.append(dict(rows[10], event_type="approved", actor_type="person", actor_id="bob", text_held=rows[10]["text_held"].replace("gl_code: ", "gl_code: 6100-Office-Supplies"),
                     details_json=json.dumps({"version_shown": sha(rows[10]["text_held"].replace("gl_code: ", "gl_code: 6100-Office-Supplies")), "approvals": 1, "needed": 1, "result": READY}))),
-                 "Record 12 (approved): The stored result should be {'approvals': 1, 'needed': 2, 'result': 'waiting for a second approval'}."),
-                ("unknown step", add(9, kind="ready_for_payment"), "Record 12 (ready_for_payment): Unknown kind of step 'ready_for_payment'."),
+                 "Record 12, \"approved\": The stored result should be {'approvals': 1, 'needed': 2, 'result': 'waiting for a second approval'}."),
+                ("unknown step", add(9, kind="ready_for_payment"), 'Record 12, "ready_for_payment": Unknown kind of step "ready_for_payment".'),
                 ("another version", lambda rows: rows[8].update(details_json=rows[8]["details_json"].replace(version, "0" * 64)),
-                 "Record 9 (approved): The version given isn't the current one. Look at the invoice again."),
-                ("another text", lambda rows: rows[7].update(text_held="Something else"), "Record 8 (agent_suggested): The agent was given a different text."),
-                ("broken details", lambda rows: rows[8].update(details_json="[]"), "Record 9 (approved): list indices must be integers or slices, not str"),
-                ("confirmed by the asker", lambda rows: rows[5].update(actor_id="alice"), "Record 6 (limit_change_confirmed): The person who asked for a change can't confirm it.")):
+                 "Record 9, \"approved\": The version given isn't the current one. Look at the invoice again."),
+                ("another text", lambda rows: rows[7].update(text_held="Something else"), "Record 8, \"agent_suggested\": The agent was given a different text."),
+                ("broken details", lambda rows: rows[8].update(details_json="[]"), "Record 9, \"approved\": list indices must be integers or slices, not str"),
+                ("confirmed by the asker", lambda rows: rows[5].update(actor_id="alice"), "Record 6, \"limit_change_confirmed\": The person who asked for a change can't confirm it.")):
             with self.subTest(name):
                 self.tamper(edit=edit, rehash=True)
                 self.finds("Chain problems: 0", f"  - Rule or table: {line}")
                 self.db.write_bytes(original)
+
+    def test_forged_fields_with_a_correct_chain(self):
+        """One record at a time is replaced by one this program would never write. The chain itself is right."""
+        second = self.ledger.change("B", "dave", {"bank_account": "NEW-9"}, "New account")  # records 12 and 13
+        self.ledger.phone_check("B", "bob", second, "555-0112", "Dana")  # 14
+        self.ledger.reject("B", "carol", "Not ours")  # 15
+        self.ledger.request_change("limit", "alice", {"currency": "USD", "amount": "7000.00"})  # 16
+        self.ledger.decline_change("limit", "bob", 16, "Too high")  # 17
+        original = self.db.read_bytes()
+        rows = [dict(r) for r in self.ledger.conn.execute("SELECT * FROM audit_events ORDER BY seq")]
+        details = {r["seq"]: json.loads(r["details_json"]) for r in rows}
+
+        def text(inv):
+            fields = ("invoice_id", "supplier", "invoice_number", "amount", "currency", "bank_account", "invoice_date", "due_date", "submitted_by", "gl_code")
+            return "\n".join([f"{k}: {inv[k]}" for k in fields] + ["invoice_text:", inv["invoice_text"]])
+
+        def inv(seq, **new):  # a submitted or changed invoice, with a text and a list of changes that fit it
+            changed = {**details[seq]["invoice"], **new}
+            result = {"text_held": text(changed), "details": {"invoice": changed}}
+            if seq == 12:
+                old = {**details[10]["invoice"], "gl_code": "6100-Office-Supplies"}
+                result["details"]["changes"] = {k: {"from": old[k], "to": changed[k]} for k in old if old[k] != changed[k]}
+            return result
+        form, other = "The stored invoice isn't in the expected form.", "The invoice names someone else."
+        fixed, fits = "The invoice ID and submitter can't change.", "The stored text doesn't match the invoice."
+        file, request = "The phone check lists other supplier details than the ones on file.", "The stored values aren't in the expected form."
+        usd = {"currency": "USD", "amount": "5000.00"}
+        for seq, new, message in (
+                (10, inv(10, amount="6000"), form), (10, inv(10, gl_code="X"), form), (10, {"actor_id": "mallory"}, other),
+                (10, {"invoice_id": "Z"}, other), (10, {"text_held": "x"}, fits),
+                (12, inv(12, amount="6000"), form), (12, inv(12, submitted_by="dave"), fixed), (12, inv(12, invoice_id="Z"), fixed),
+                (12, inv(12, bank_account="ACCT-1"), "Nothing was changed."), (12, {"details": {"changes": {}}}, "The listed changes don't match the invoice."),
+                (12, {"details": {"reason": " "}}, "A reason is required."), (12, {"text_held": "x"}, fits),
+                (13, {"details": {"action": None}}, "The suggestion has no action or reasons."), (13, {"details": {"reasons": "x"}}, "The suggestion has no action or reasons."),
+                (14, {"details": {"bank_account": "ACCT-1"}}, "The phone check names another bank account."),
+                (14, {"details": {"account_on_file": "NEW-9"}}, file), (14, {"details": {"number_on_file": "555-0199"}}, file),
+                (14, {"details": {"spoke_to": ""}}, "The person you spoke to is required."),
+                (14, {"text_held": "x"}, "The version given isn't the current one. Look at the invoice again."),
+                (15, {"details": {"reason": ""}}, "A reason is required."), (15, {"text_held": "x"}, fits),
+                (16, {"details": {"to": {"currency": "usd", "amount": "7000.00"}}}, request),
+                (16, {"details": {"from": None}}, "The listed old values aren't the ones on file."),
+                (16, {"details": {"to": usd}}, "Nothing would change."),
+                (17, {"details": {"reason": ""}}, "A reason is required."), (17, {"details": {"request": 99}}, 'There is no open limit request with number "99".')):
+            with self.subTest(seq=seq, message=message, new=str(new)[:60]):
+                def edit(stored):
+                    fields = dict(new)
+                    stored[seq - 1]["details_json"] = json.dumps({**details[seq], **fields.pop("details", {})})
+                    stored[seq - 1].update(fields)
+                self.tamper(edit=edit, rehash=True)
+                self.finds("Chain problems: 0", f'  - Rule or table: Record {seq}, "{rows[seq - 1]["event_type"]}": {message}')
+                self.assertEqual(self.command("show", "--db", self.db, "--invoice", "B")[0], 1)
+                self.db.write_bytes(original)
+
+    def test_forged_approval_without_a_code(self):
+        def edit(stored):
+            held = stored[6]["text_held"]
+            stored[8].update(text_held=held, details_json=json.dumps({"version_shown": sha(held), "approvals": 1, "needed": 1, "result": READY}))
+            del stored[7]  # the agent's suggestion, which set the code
+        self.tamper(edit=edit, rehash=True)
+        self.finds('  - Rule or table: Record 8, "approved": A person must choose an expense code first.')
+
+    def test_show_without_a_suggestion(self):
+        self.tamper("DELETE FROM audit_events WHERE seq = 11; UPDATE invoices SET gl_code = '' WHERE key = 'B';")
+        self.assertIn("Agent suggested: nothing recorded", self.shown("B"))
+
+    def test_every_table_column_is_compared(self):
+        original = self.db.read_bytes()
+        for table, columns in v.TABLE_COLUMNS.items():
+            for column in columns:
+                with self.subTest(f"{table}.{column}"):
+                    self.ledger.conn.execute(f"UPDATE {table} SET {column} = 'x' WHERE rowid = (SELECT MIN(rowid) FROM {table})")
+                    self.finds("Rule and table problems: 1")
+                    self.db.write_bytes(original)
+
+    def test_second_row_with_the_same_key(self):
+        """The index is cut loose from the table, so SQLite accepts a second, edited row for A."""
+        saved, names = self.save(), ", ".join(v.TABLE_COLUMNS["invoices"])
+        conn = sqlite3.connect(self.db, isolation_level=None)
+        conn.execute(f"CREATE TABLE clone (key TEXT, {names})")
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute("UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'invoices') WHERE name = 'clone'")
+        conn.close()
+        conn = sqlite3.connect(self.db, isolation_level=None)
+        conn.execute("UPDATE clone SET rowid = 100 WHERE key = 'A'")
+        conn.execute("INSERT INTO clone SELECT * FROM clone WHERE rowid = 100")
+        conn.execute("UPDATE clone SET rowid = 1, amount = '999999.00' WHERE rowid = 101")
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute("DELETE FROM sqlite_master WHERE name = 'clone'")
+        conn.close()
+        report = self.finds('  - Rule or table: Table invoices: "A" is there more than once.', saved=saved)
+        self.assertTrue([line for line in report if line.startswith('  - Rule or table: Database file: "')], report)
+
+    def test_integrity_check_alone(self):
+        conn = sqlite3.connect(self.db, isolation_level=None)  # one index entry is lost, every row is still right
+        conn.execute("CREATE TABLE clone (key TEXT PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute("UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_limits_1') WHERE name = 'clone'")
+        conn.close()
+        conn = sqlite3.connect(self.db, isolation_level=None)
+        conn.execute("DELETE FROM clone")
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute("DELETE FROM sqlite_master WHERE name = 'clone'")
+        conn.close()
+        report = self.finds("Chain problems: 0")
+        self.assertTrue([line for line in report if line.startswith('  - Rule or table: Database file: "')], report)
+
+    def test_no_step_is_added_to_a_broken_or_unknown_record(self):
+        original = self.db.read_bytes()
+        for edit, rehash in ((lambda rows: rows[8].update(recorded_at="2020-01-01"), False), (lambda rows: rows.append(dict(rows[10], rules_version="rules-v9")), True)):
+            self.tamper(edit=edit, rehash=rehash)
+            fresh = Ledger(self.db)  # a new connection, because this test swaps the file underneath
+            with self.assertRaisesRegex(RuleViolation, r"has 1 problem\(s\), so nothing was added"):
+                fresh.reject("B", "carol", "No")
+            fresh.close()
+            self.db.write_bytes(original)
+
+    def test_reading_is_one_view_and_never_writes(self):
+        with v.reading(self.db) as conn:
+            conn.execute("SELECT * FROM limits").fetchall()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                self.ledger.reject("B", "carol", "No")  # can't slip in between two reads of one check
+            self.assertRaises(sqlite3.OperationalError, conn.execute, "DELETE FROM limits")
 
     def test_database_protections(self):
         conn = self.ledger.conn
@@ -412,9 +599,9 @@ class Verify(Base):
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute(sql)
         conn.execute("DROP TRIGGER no_update")
-        self.finds("  - Rule or table: Database structure: trigger no_update is missing, added or changed.", "Rule and table problems: 1")
+        self.finds("  - Rule or table: Database structure: \"trigger no_update\" is missing, added or changed.", "Rule and table problems: 1")
         conn.execute("CREATE TRIGGER no_update BEFORE UPDATE ON audit_events BEGIN SELECT 1; END")  # right name, does nothing
-        self.finds("  - Rule or table: Database structure: trigger no_update is missing, added or changed.")
+        self.finds("  - Rule or table: Database structure: \"trigger no_update\" is missing, added or changed.")
 
     def test_swapped_database(self):
         saved, other = self.save(), self.dir / "other"
@@ -429,7 +616,7 @@ class Verify(Base):
 
     def test_couldnt_check_is_never_a_pass(self):
         bad = self.dir / "bad.json"
-        for content in ("", "{", "[]", "null", '{"records": 11}', '{"records": true, "latest_hash": "%s"}' % ("0" * 64),
+        for content in ("", "{", "[]", "null", '{"records": 11}', '{"records": 0, "latest_hash": "%s"}' % ("0" * 64), '{"records": true, "latest_hash": "%s"}' % ("0" * 64),
                         '{"records": 11, "latest_hash": "abc"}', '{"records": "11", "latest_hash": "%s"}' % ("0" * 64), "\x00"):
             with self.subTest(content):
                 bad.write_text(content)
@@ -450,7 +637,7 @@ class Verify(Base):
         self.tamper(edit=lambda rows: rows.append(dict(rows[10], rules_version="rules-v9")), rehash=True)
         code, report = self.check()
         self.assertEqual(code, 4)
-        self.assertIn("  - Couldn't check: Record 12: made under rules-v9, but this program only knows rules-v2.", report)
+        self.assertIn("  - Couldn't check: Record 12: made under \"rules-v9\", but this program only knows rules-v3.", report)
 
     def test_a_tampered_name_cannot_fake_report_lines(self):
         self.tamper(sql="INSERT INTO limits VALUES ('x' || char(10) || 'Verdict: OK', 'USD', '1.00');")
@@ -475,15 +662,38 @@ class ExportAndCsv(Base):
         summary = (folder / "summary.txt").read_text(encoding="utf-8").splitlines()
         self.assertEqual(summary[0], "Audit trail check")
         self.assertIn(PARTIAL, summary)
-        self.assertEqual(summary[-3:], ["Who was named as approving the current version",
-            f"  A | Red Paper Co | INV-1 | 100.00 USD | 6100-Office-Supplies | {READY} | @bob at {when}",
-            "  +B | Red Paper Co | 2 | 6000.00 USD | 6100-Office-Supplies | waiting for approval | nobody"])
+        self.assertEqual(summary[summary.index("Who was named as approving the current version") + 1:], ["",
+            'Invoice "A"', f"  status: {READY}", "  approvals recorded: 1", f'  approval 1: "@bob" at "{when}"', '  supplier: "Red Paper Co"',
+            '  invoice_number: "INV-1"', '  amount: "100.00"', '  currency: "USD"', '  bank_account: "ACCT-1"', '  gl_code: "6100-Office-Supplies"', "",
+            'Invoice "+B"', "  status: waiting for approval", "  approvals recorded: 0", '  supplier: "Red Paper Co"', '  invoice_number: "2"',
+            '  amount: "6000.00"', '  currency: "USD"', '  bank_account: "ACCT-1"', '  gl_code: "6100-Office-Supplies"',
+            "  note: Two people must approve: above the limit of 5000.00 USD."])
         self.assertEqual(self.command("export", "--db", self.db, "--out", folder)[0], 1)  # not empty
         self.assertEqual(len(list(folder.iterdir())), 3)
         (self.dir / "used").mkdir()
         (self.dir / "used" / "notes.txt").write_text("mine")
         self.assertEqual(self.command("export", "--db", self.db, "--out", self.dir / "used")[0], 1)
         self.assertEqual(len(list((self.dir / "used").iterdir())), 1)
+
+    def test_values_cannot_pose_as_other_fields(self):
+        number = 'INV-5 | 9000.00 USD | ready; carol at 2026" at "x' + " " * 90 + "approvals recorded: 2"
+        version = self.ledger.submit(invoice("A", number, "9000.00", invoice_text="Paper" + " " * 75 + "Version: 0000\n" + "\u3164" * 20 + "Note: fine"))
+        self.ledger.approve("A", "bob at 2026-01-01; carol", version)
+        self.command("export", "--db", self.db, "--out", self.dir / "e")
+        shown, summary = self.shown("A"), (self.dir / "e" / "summary.txt").read_text(encoding="utf-8").splitlines()
+        expected = '  invoice_number: "INV-5 | 9000.00 USD | ready; carol at 2026\\" at \\"x' + "\\u0020" * 90 + 'approvals recorded: 2"'
+        for report in (shown, summary):
+            self.assertIn(expected, report)
+        self.assertIn("  approvals recorded: 1", summary)
+        self.assertEqual([line[:42] for line in summary if line.startswith("  approval ")], ['  approval 1: "bob at 2026-01-01; carol" a'])
+        self.assertEqual([line for line in shown if line.startswith("  | ")],  # 5 + 65 spaces, 10 spaces + 13 letters, 20 x 6 code letters + 10
+                         ["  | Paper" + " " * 65, "  | " + " " * 10 + "Version: 0000", "  | " + ("\\u3164" * 12)[:70], "  | " + ("\\u3164" * 20)[70:] + "Note: fine"])
+        self.assertEqual(quoted('a\\"  b'), '"a\\\\\\"\\u0020\\u0020b"')
+
+    def test_formulas_inside_a_cell(self):
+        for value, cell in (("=1", "'=1"), ("  =1", "  '=1"), ("\uff1d1", "'\uff1d1"), ("a;=1", "a;'=1"), ("a\n-1", "a\n'-1"), ("a\t+1", "a\t'+1"), ("a\n\t-1", "a\n\t'-1"), ("a\r@x", "a\r'@x"),
+                            ("a=1", "a=1"), ("INV-1; b", "INV-1; b"), ("", "")):
+            self.assertEqual(v._cell(value), cell)
 
     def test_strict_csv(self):
         path, columns = self.dir / "s.csv", ("name", "phone_number")
@@ -511,7 +721,7 @@ class AtTheSameMoment(Base):
         return sorted(results, key=lambda r: r[1])
 
     def test_two_approvals(self):
-        for invoice_id, amount, names, message in (("A", "100.00", "bc", "A is closed"), ("B", "6000.00", "bb", "already approved this version")):
+        for invoice_id, amount, names, message in (("A", "100.00", "bc", '"A" is closed'), ("B", "6000.00", "bb", "already approved this version")):
             version = self.ledger.submit(invoice(invoice_id, invoice_id, amount))
             first, second = self.race(*(f"l.approve('{invoice_id}', '{n}', '{version}')" for n in names))
             self.assertEqual((first, second[1]), (("", 0), 1))
@@ -557,7 +767,7 @@ class CommandsAndReadme(unittest.TestCase):
             self.assertEqual(run("approve", "--db", db, "--invoice", "DEMO-7", "--name", "carol", "--version", "0" * 64),
                              (1, "Not done: The version given isn't the current one. Look at the invoice again.\n"))
             approved = run("approve", "--db", db, "--invoice", "DEMO-7", "--name", "carol@acme-demo.example.com", "--version", version)
-            self.assertEqual(approved, (0, f"Recorded: carol@acme-demo.example.com approved DEMO-7. 2 of 2: {READY}.\n"))
+            self.assertEqual(approved, (0, f'Recorded: "carol@acme-demo.example.com" approved "DEMO-7". 2 of 2: {READY}.\n'))
             later = run("verify", "--db", db, "--saved-hash", "out/demo-001/saved-hash.json")
             self.assertEqual(later[0], 3)
             readme = (REPO / "README.md").read_text(encoding="utf-8")
